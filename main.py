@@ -1,4 +1,4 @@
-import os, time, json, sqlite3, logging
+import os, time, json, sqlite3, logging, hmac
 from datetime import datetime
 import requests
 
@@ -7,6 +7,7 @@ if not TOKEN:
     raise SystemExit('Set RUBIKA_BOT_TOKEN in your hosting environment.')
 API = f'https://botapi.rubika.ir/v3/{TOKEN}'
 DB = os.getenv('DB_PATH', 'world_war.db')
+OWNER_SETUP_CODE = os.getenv('OWNER_SETUP_CODE', '').strip()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
 COUNTRIES = [
@@ -31,6 +32,7 @@ def db():
     c.execute('''CREATE TABLE IF NOT EXISTS players(user_id TEXT PRIMARY KEY, chat_id TEXT, country TEXT UNIQUE, coins REAL DEFAULT 10000, population INTEGER DEFAULT 1000, last_tick REAL, public_message TEXT DEFAULT '')''')
     c.execute('''CREATE TABLE IF NOT EXISTS buildings(user_id TEXT, name TEXT, level INTEGER DEFAULT 1, active INTEGER DEFAULT 0, PRIMARY KEY(user_id,name))''')
     c.execute('''CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1), user_id TEXT NOT NULL, chat_id TEXT NOT NULL, created_at REAL NOT NULL)''')
     c.commit(); return c
 
 def api(method, payload):
@@ -46,7 +48,7 @@ def send(chat_id, text, keyboard=None):
 
 def keypad(rows):
     return {'rows':[{'buttons':[{'button_id':b,'button_text':b,'type':'Simple'} for b in row]} for row in rows], 'resize_keyboard':True, 'on_time_keyboard':False}
-MAIN=keypad([['🏳 انتخاب کشور','🏛 مدیریت کشور'],['💰 اقتصاد من','🏗 ساختمان‌ها'],['📊 رتبه‌بندی','📣 پیام کشوری'],['ℹ راهنما']])
+MAIN=keypad([['🏳 انتخاب کشور','🏛 مدیریت کشور'],['💰 اقتصاد من','🏗 ساختمان‌ها'],['📊 رتبه‌بندی','📣 پیام کشوری'],['👑 پنل مالک'],['ℹ راهنما']])
 
 def get_text(update):
     msg=update.get('message') or update.get('new_message') or update.get('edited_message') or {}
@@ -81,7 +83,26 @@ def choose_country(c,chat,user):
     c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",('select:'+user,'1')); c.commit()
 
 def handle(chat,user,text):
-    c=db(); p=player(c,user)
+    c=db()
+    # ثبت مالک فقط یک‌بار انجام می‌شود؛ شناسه مالک در دیتابیس قفل می‌شود.
+    owner=c.execute('SELECT user_id FROM owner WHERE singleton=1').fetchone()
+    if text.startswith('ثبت مالک '):
+        supplied=text[len('ثبت مالک '):].strip()
+        if owner:
+            send(chat,'⛔ مالک اصلی قبلاً ثبت شده و امکان تغییر آن وجود ندارد.')
+            return
+        if not OWNER_SETUP_CODE:
+            send(chat,'ثبت مالک هنوز از تنظیمات امن سرور فعال نشده است. مدیر سرور باید OWNER_SETUP_CODE را تنظیم کند.')
+            return
+        if not hmac.compare_digest(supplied, OWNER_SETUP_CODE):
+            send(chat,'❌ کد ثبت مالک نادرست است.')
+            return
+        c.execute('INSERT INTO owner(singleton,user_id,chat_id,created_at) VALUES(1,?,?,?)',(user,chat,time.time()))
+        c.commit()
+        logging.warning('Primary owner registered: user_id=%s', user)
+        send(chat,'👑 حساب تو به‌عنوان مالک اصلی ثبت شد. این ثبت دائمی است و از طریق ربات قابل انتقال نیست.',MAIN)
+        return
+    p=player(c,user)
     if text in ('/start','شروع'):
         send(chat,'🌍 به بازی جنگ جهانی خوش آمدی!\nبرای شروع یک کشور انتخاب کن. هر کشور فقط یک مالک دارد.\nسرمایه آغازین: ۱۰٬۰۰۰ سکه',MAIN); return
     if text=='🏳 انتخاب کشور' or (not p and text=='انتخاب کشور'):
@@ -93,6 +114,15 @@ def handle(chat,user,text):
         c.execute('INSERT OR REPLACE INTO players(user_id,chat_id,country,coins,population,last_tick) VALUES(?,?,?,?,?,?)',(user,chat,text,10000,1000,time.time()))
         c.execute('DELETE FROM meta WHERE k=?',('select:'+user,)); c.commit()
         send(chat,f'✅ کشور {text} برای همیشه به حساب تو اختصاص یافت.\nسرمایه: ۱۰٬۰۰۰ سکه\nجمعیت: ۱٬۰۰۰ نفر',MAIN); return
+    if text=='👑 پنل مالک':
+        owner=c.execute('SELECT user_id FROM owner WHERE singleton=1').fetchone()
+        if not owner or owner['user_id'] != user:
+            send(chat,'⛔ این بخش فقط برای مالک اصلی است.',MAIN)
+            return
+        total=c.execute('SELECT COUNT(*) AS n FROM players').fetchone()['n']
+        countries=c.execute('SELECT COUNT(*) AS n FROM players WHERE country IS NOT NULL').fetchone()['n']
+        send(chat,f'👑 پنل مالک اصلی\nشناسه مالک: {user}\nتعداد بازیکنان: {total}\nکشورهای انتخاب‌شده: {countries}\n\nمالک اصلی در این نسخه قابل تغییر یا حذف از طریق ربات نیست.',MAIN)
+        return
     if text=='ℹ راهنما':
         send(chat,'راهنما:\n۱) یک کشور انتخاب کن؛ کشورها قابل انتخاب مجدد نیستند.\n۲) از ساختمان‌ها، هرکدام را بخری و برای فعال‌سازی بودجه بگذاری.\n۳) ساختمان فعال درآمد و رشد جمعیت ایجاد می‌کند.\n۴) درآمد پایه کشور ۰٫۰۰۱ سکه در ثانیه است.\n۵) پیام کشوری برای همه بازیکنان ارسال می‌شود.\nاین نسخه روی اقتصاد، دیپلماسی و رقابت امتیازی تمرکز دارد؛ جنگ‌افزار و شبیه‌سازی حمله ندارد.',MAIN); return
     if not p:
